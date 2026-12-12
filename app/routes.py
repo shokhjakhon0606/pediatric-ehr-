@@ -1,8 +1,8 @@
-from flask import Blueprint, render_template, redirect, url_for, request, flash, abort
+from flask import Blueprint, render_template, redirect, url_for, request, flash, abort, jsonify
 from flask_login import login_user, logout_user, login_required, current_user
 from werkzeug.utils import secure_filename
 from datetime import datetime
-from sqlalchemy import func, desc
+from sqlalchemy import func, desc, text
 import os
 
 from app import db
@@ -32,6 +32,17 @@ def home():
     if current_user.is_authenticated:
         return redirect(url_for('main.dashboard'))
     return redirect(url_for('main.login'))
+
+
+# ---------------- HEALTH CHECK ----------------
+@main.route('/health')
+def health():
+    """Used by Docker HEALTHCHECK, the CD smoke test and the hosting platform."""
+    try:
+        db.session.execute(text("SELECT 1"))
+        return jsonify(status="ok", database="ok"), 200
+    except Exception:
+        return jsonify(status="error", database="unreachable"), 503
 
 
 # ---------------- ABOUT ----------------

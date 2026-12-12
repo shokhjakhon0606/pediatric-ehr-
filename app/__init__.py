@@ -8,9 +8,10 @@ db = SQLAlchemy()
 login_manager = LoginManager()
 login_manager.login_view = 'main.login'
 
-def create_app():
+
+def create_app(config_class=Config):
     app = Flask(__name__)
-    app.config.from_object(Config)
+    app.config.from_object(config_class)
 
     # Initialize extensions with app
     db.init_app(app)
@@ -22,7 +23,7 @@ def create_app():
     # Define user loader inside app context
     @login_manager.user_loader
     def load_user(user_id):
-        return Doctor.query.get(int(user_id))
+        return db.session.get(Doctor, int(user_id))
 
     # Import and register routes
     from app.routes import main

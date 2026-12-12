@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+instance/
+*.db
+.pytest_cache/
+.coverage
+coverage.xml
+test-results.xml
+htmlcov/
+
+# Patient/doctor photos are personal health data and must never be committed
+app/static/uploads/*
+!app/static/uploads/.gitkeep

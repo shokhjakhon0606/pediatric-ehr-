@@ -1,0 +1,13 @@
+.git
+.github
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+tests/
+.pytest_cache/
+.coverage
+coverage.xml
+app/static/uploads/*
+!app/static/uploads/.gitkeep

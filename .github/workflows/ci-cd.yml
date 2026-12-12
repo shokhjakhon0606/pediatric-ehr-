@@ -1,0 +1,229 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Cancel an older run on the same branch when a new commit arrives
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/pediatric-ehr
+
+jobs:
+  # ------------------------------------------------------------------
+  # Stage 1 (CI): code quality and security checks
+  # ------------------------------------------------------------------
+  lint-and-security:
+    name: Lint & security scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint (flake8)
+        run: flake8 .
+
+      - name: Static security analysis (Bandit)
+        run: bandit -r app -ll
+
+      - name: Dependency vulnerability scan (pip-audit)
+        run: pip-audit -r requirements.txt
+
+  # ------------------------------------------------------------------
+  # Stage 2 (CI): automated tests
+  #   - unit/integration tests on SQLite for two Python versions
+  #   - the same tests against a real MySQL 8 service (production-like DB)
+  # ------------------------------------------------------------------
+  test:
+    name: Tests (Python ${{ matrix.python }}, ${{ matrix.db }})
+    runs-on: ubuntu-latest
+    needs: lint-and-security
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.11"
+            db: sqlite
+          - python: "3.12"
+            db: sqlite
+          - python: "3.12"
+            db: mysql
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: ehr_test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -proot"
+          --health-interval=10s --health-timeout=5s --health-retries=5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run tests with coverage
+        env:
+          TEST_DATABASE_URL: ${{ matrix.db == 'mysql' && 'mysql+pymysql://root:root@127.0.0.1:3306/ehr_test' || 'sqlite:///:memory:' }}
+        run: >
+          pytest --cov=app --cov-report=xml --cov-report=term
+          --cov-fail-under=60 --junitxml=test-results.xml
+
+      - name: Upload test & coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ matrix.python }}-${{ matrix.db }}
+          path: |
+            test-results.xml
+            coverage.xml
+
+  # ------------------------------------------------------------------
+  # Stage 3 (CD): package as a Docker image, smoke-test it, push to GHCR
+  # ------------------------------------------------------------------
+  build:
+    name: Build & smoke-test Docker image
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t $IMAGE_NAME:${{ github.sha }} .
+
+      - name: Smoke test (start container, call /health)
+        run: |
+          docker run -d --name ehr -p 8000:8000 \
+            -e SECRET_KEY=ci-smoke-test \
+            -e DATABASE_URL=sqlite:////tmp/smoke.db \
+            $IMAGE_NAME:${{ github.sha }}
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost:8000/health; then echo; echo "Smoke test passed"; exit 0; fi
+            sleep 2
+          done
+          echo "Smoke test failed"; docker logs ehr; exit 1
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image (main branch only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker tag $IMAGE_NAME:${{ github.sha }} $IMAGE_NAME:latest
+          docker push $IMAGE_NAME:${{ github.sha }}
+          docker push $IMAGE_NAME:latest
+
+  # ------------------------------------------------------------------
+  # Stage 4 (CD): automatic deployment to staging (main branch only)
+  # ------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy to staging
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+    steps:
+      - name: Trigger Render deploy
+        env:
+          DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_STAGING }}
+        run: |
+          if [ -z "$DEPLOY_HOOK" ]; then
+            echo "::warning::RENDER_DEPLOY_HOOK_STAGING secret not set - skipping deploy"
+            exit 0
+          fi
+          curl -fsS -X POST "$DEPLOY_HOOK"
+
+      - name: Post-deploy health check
+        env:
+          STAGING_URL: ${{ vars.STAGING_URL }}
+        run: |
+          if [ -z "$STAGING_URL" ]; then echo "STAGING_URL not set - skipping"; exit 0; fi
+          # Render free instances need time to rebuild and wake up
+          for i in $(seq 1 30); do
+            if curl -fsS "$STAGING_URL/health"; then echo; echo "Staging is healthy"; exit 0; fi
+            sleep 20
+          done
+          echo "::error::Staging did not become healthy"; exit 1
+
+  # ------------------------------------------------------------------
+  # Stage 5 (CD): production release - requires manual approval
+  #   (configure "Required reviewers" on the production environment)
+  # ------------------------------------------------------------------
+  deploy-production:
+    name: Deploy to production (manual approval)
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL }}
+    steps:
+      - name: Trigger production deploy
+        env:
+          DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_PRODUCTION }}
+        run: |
+          if [ -z "$DEPLOY_HOOK" ]; then
+            echo "::warning::RENDER_DEPLOY_HOOK_PRODUCTION secret not set - skipping deploy"
+            exit 0
+          fi
+          curl -fsS -X POST "$DEPLOY_HOOK"
+
+  # ------------------------------------------------------------------
+  # Feedback loop: summary of every run, shown on the Actions page
+  # ------------------------------------------------------------------
+  report:
+    name: Pipeline summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [lint-and-security, test, build, deploy-staging]
+    steps:
+      - name: Write summary
+        run: |
+          {
+            echo "## Pipeline result for \`${GITHUB_SHA::7}\`"
+            echo "| Stage | Result |"
+            echo "|---|---|"
+            echo "| Lint & security | ${{ needs.lint-and-security.result }} |"
+            echo "| Tests | ${{ needs.test.result }} |"
+            echo "| Docker build | ${{ needs.build.result }} |"
+            echo "| Staging deploy | ${{ needs.deploy-staging.result }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail if any stage failed
+        if: contains(needs.*.result, 'failure')
+        run: exit 1

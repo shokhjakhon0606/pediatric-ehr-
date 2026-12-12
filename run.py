@@ -1,5 +1,7 @@
 import os
 
+from sqlalchemy.exc import IntegrityError
+
 from app import create_app, db
 from app.models import Doctor
 
@@ -18,8 +20,13 @@ with app.app_context():
         d = Doctor(username=default_username, email=default_email)
         d.set_password(default_password)
         db.session.add(d)
-        db.session.commit()
-        print("Default doctor/admin created:", default_email)
+        try:
+            db.session.commit()
+            print("Default doctor/admin created:", default_email)
+        except IntegrityError:
+            # Several gunicorn workers start at the same time; another worker
+            # already created the admin, so this one just carries on.
+            db.session.rollback()
 
 if __name__ == "__main__":
     app.run(debug=os.getenv("FLASK_DEBUG", "0") == "1")
